@@ -125,6 +125,7 @@ insert into recruit_offers (event_id, game_id, target_id, accepted)
 update event_results set kind = 'kill', target_id = null where kind = 'recruit';
 alter table events add column if not exists reminded boolean not null default false;
 alter table events add column if not exists reminded_morning boolean not null default false;
+alter table events add column if not exists nudged_at timestamptz;
 -- The public who-voted-for-whom text, saved at the reveal so the app and Slack show exactly the same thing.
 -- It is only readable once the event is revealed, through the same policy as the result itself.
 alter table event_results add column if not exists votes text;
@@ -339,7 +340,7 @@ begin
   delete from events where game_id = p_game and status = 'scheduled';
   insert into events (game_id, kind, opens_at, closes_at, reveals_at, status, untimed)
   values (p_game, 'banishment', t, t + interval '10 years', t + interval '10 years', 'open', true);
-  perform slack_post('The final banishment vote is open. There is no deadline: it closes when everyone has voted. Roles are no longer revealed.');
+  perform slack_post('The final banishment vote is open. There are no more murders and roles are no longer revealed. There is no deadline: it closes when everyone alive has voted.', true);
 end $$;
 
 create or replace function cast_vote(p_event uuid, p_target uuid) returns void language plpgsql security definer set search_path = public as $$
@@ -716,7 +717,7 @@ begin
       update games set phase = 'endgame' where id = ev.game_id;
       insert into events (game_id, kind, opens_at, closes_at, reveals_at, status, untimed)
       values (ev.game_id, 'endgame', t, t + interval '10 years', t + interval '10 years', 'open', true);
-      perform slack_post('The end game vote is open. Everyone chooses: end the game, or keep playing. There is no deadline.');
+      perform slack_post('The end game vote is open. Everyone alive chooses: end the game, or keep playing. There is no deadline: it closes when everyone has answered.', true);
     end;
   end if;
 end $$;
@@ -772,7 +773,7 @@ begin
         delete from events where game_id = e.game_id and status = 'scheduled' and id <> e.id;
         update events set status = 'open', untimed = true,
           closes_at = p_now + interval '10 years', reveals_at = p_now + interval '10 years' where id = e.id;
-        perform slack_post('The final banishment vote is open. There is no deadline: it closes when everyone has voted. Roles are no longer revealed.');
+        perform slack_post('The final banishment vote is open. There are no more murders and roles are no longer revealed. There is no deadline: it closes when everyone alive has voted.', true);
       else
         update events set status = 'open' where id = e.id;
         -- Beyond 2 traitors nobody can be recruited, so nobody needs the morning to refuse and the traitors get the whole window.
@@ -807,6 +808,25 @@ begin
     if v_names is not null then
       perform slack_post(format('Reminder: the banishment vote closes %s. Still to vote: %s.',
                                 to_char(e.closes_at at time zone tz, 'FMDay "at" HH24:MI'), v_names), true);
+    end if;
+  end loop;
+
+  -- Votes with no deadline never reach the reminders above, so nudge once each working morning (never Fri-Sun) until
+  -- everyone has answered. Not on the day one opens, since it opens at lunchtime.
+  for e in select ev.* from events ev join games g on g.id = ev.game_id
+           cross join lateral (select (date_trunc('day', p_now at time zone g.tz) + interval '9 hours') at time zone g.tz as t) d
+           where g.status = 'active' and ev.status = 'open' and ev.untimed
+             and extract(isodow from p_now at time zone g.tz) < 5 and d.t <= p_now
+             and ev.opens_at < d.t and (ev.nudged_at is null or ev.nudged_at < d.t)
+           order by ev.opens_at loop
+    update events set nudged_at = p_now where id = e.id;
+    select string_agg(p.display_name, ', ' order by p.display_name) into v_names from players p
+    where p.game_id = e.game_id and p.alive
+      and not exists (select 1 from actions a where a.event_id = e.id and a.player_id = p.id
+                      and (a.target_id is not null or a.end_vote is not null));
+    if v_names is not null then
+      perform slack_post(format('Reminder: the %s vote is still open and closes when everyone has answered. Still to answer: %s.',
+                                case e.kind when 'endgame' then 'end game' else 'final banishment' end, v_names), true);
     end if;
   end loop;
 end $$;

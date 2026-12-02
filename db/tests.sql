@@ -1189,6 +1189,24 @@ select tests.throws(format($$select gm_start_endgame(%L)$$, tests.g()), 'already
 select tests.reset();
 rollback to savepoint s14d;
 
+-- a vote with no deadline is nudged once each working morning, not on weekends
+savepoint s14f;
+select set_config('t.g', tests.make_game(6)::text, false);
+update games set phase = 'final' where id = tests.g();
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, untimed) values
+  ('00000000-0000-0000-0000-0000000000e2', tests.g(), 'banishment', '2026-12-07 13:00+00', '2036-12-07 13:00+00', '2036-12-07 13:00+00', 'open', true);
+select advance_games('2026-12-07 15:00+00');
+select tests.eq((select nudged_at is null from events where id = '00000000-0000-0000-0000-0000000000e2'), true, 'no nudge the afternoon it opens');
+select advance_games('2026-12-08 09:30+00');
+select tests.eq((select nudged_at from events where id = '00000000-0000-0000-0000-0000000000e2'), '2026-12-08 09:30+00'::timestamptz, 'nudged the next morning');
+select advance_games('2026-12-08 11:00+00');
+select tests.eq((select nudged_at from events where id = '00000000-0000-0000-0000-0000000000e2'), '2026-12-08 09:30+00'::timestamptz, 'only once a day');
+select advance_games('2026-12-12 09:30+00');
+select tests.eq((select nudged_at from events where id = '00000000-0000-0000-0000-0000000000e2'), '2026-12-08 09:30+00'::timestamptz, 'no nudge on a Saturday');
+select advance_games('2026-12-14 09:30+00');
+select tests.eq((select nudged_at from events where id = '00000000-0000-0000-0000-0000000000e2'), '2026-12-14 09:30+00'::timestamptz, 'nudged again on Monday');
+rollback to savepoint s14f;
+
 -------------------------------------------------------------------- 15. archiving a finished game
 savepoint s15;
 insert into admins values ('gm@org.test') on conflict do nothing;
