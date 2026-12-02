@@ -799,7 +799,9 @@ select tests.eq(pg_temp.bd('x'), E'Votes:\n• f: 3 (a, b, c)\n• g: 1 (d)\nDid
 -- a tie is called out
 select pg_temp.mkb('t');
 select pg_temp.vote('t', 'a', 'f'); select pg_temp.vote('t', 'b', 'g');
-select tests.ok(pg_temp.bd('t') like '%Tie on 1 vote between f and g, decided at random.%', 'a tie is announced as random');
+select tests.ok(pg_temp.bd('t') like '%Tie on 1 vote between f and g. Decided at random.%', 'a tie with no result yet is announced as random');
+insert into event_results (event_id, game_id, target_id) select id, tests.g(), tests.pid(tests.g(), 'g') from ev where name = 't';
+select tests.ok(pg_temp.bd('t') like '%Tie on 1 vote between f and g. The game flipped a coin and g is out.%', 'a decided tie names who the coin took');
 select tests.ok(pg_temp.bd('x') not like '%Tie%', 'no tie line when there is a clear winner');
 
 -- nothing counted means nothing announced

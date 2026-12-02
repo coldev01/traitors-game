@@ -634,7 +634,7 @@ end $$;
 -- the GM skipped the round) so nothing is announced. Must run before the result is applied: the banished
 -- player is marked dead there, and their votes would otherwise drop out.
 create or replace function vote_breakdown(p_event uuid) returns text language plpgsql stable security definer set search_path = public as $$
-declare v_game uuid; v_lines text; v_top int; v_tied text; v_missing text;
+declare v_game uuid; v_lines text; v_top int; v_tied text; v_missing text; v_out text;
 begin
   select game_id into v_game from events where id = p_event;
   select string_agg(format('• %s: %s (%s)', tname, cnt, voters), E'\n' order by cnt desc, tname), max(cnt)
@@ -655,12 +655,15 @@ begin
         where a.event_id = p_event and a.target_id is not null
         group by t.id, t.display_name having count(*) = v_top) y;
 
+  select p.display_name into v_out from event_results r join players p on p.id = r.target_id where r.event_id = p_event;
+
   select string_agg(p.display_name, ', ' order by p.display_name) into v_missing from players p
   where p.game_id = v_game and p.alive
     and not exists (select 1 from actions a where a.event_id = p_event and a.player_id = p.id and a.target_id is not null);
 
   return 'Votes:' || E'\n' || v_lines
-    || case when v_tied like '% and %' then E'\n' || format('Tie on %s vote%s between %s, decided at random.', v_top, case when v_top = 1 then '' else 's' end, v_tied) else '' end
+    || case when v_tied like '% and %' then E'\n' || format('Tie on %s vote%s between %s.', v_top, case when v_top = 1 then '' else 's' end, v_tied)
+         || case when v_out is not null then format(' The game flipped a coin and %s is out.', v_out) else ' Decided at random.' end else '' end
     || case when v_missing is not null then E'\n' || 'Did not vote: ' || v_missing || '.' else '' end;
 end $$;
 
