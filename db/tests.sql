@@ -514,6 +514,21 @@ select tests.ok((select role_public from players where id = tests.pid(tests.g(),
 select tests.eq((select count(*) from roles r join players p on p.id = r.player_id where r.role = 'traitor' and p.game_id = tests.g()), 2::bigint, 'the traitors are back to the original two');
 rollback to savepoint s6b;
 
+-- the last murder: with 7 or fewer alive the next banishment is the final one, so no recruiting
+savepoint s6z;
+select set_config('t.g', tests.make_game(8)::text, false);
+select tests.set_traitors(tests.g(), '{a,b}');
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, picks_close_at) values
+  ('00000000-0000-0000-0000-0000000000d9', tests.g(), 'murder', now() - interval '1 hour', now() + interval '1 hour', now() + interval '5 hours', 'open', now() + interval '30 minutes');
+select tests.act_as('a');
+select tests.lives(format($$select pick_recruit('00000000-0000-0000-0000-0000000000d9', %L)$$, tests.pid(tests.g(), 'c')), '8 alive: recruiting allowed');
+select tests.reset();
+update players set alive = false where id = tests.pid(tests.g(), 'h');
+select tests.act_as('a');
+select tests.throws(format($$select pick_recruit('00000000-0000-0000-0000-0000000000d9', %L)$$, tests.pid(tests.g(), 'd')), 'recruitment not available', '7 alive: no recruiting on the last murder');
+select tests.reset();
+rollback to savepoint s6z;
+
 -------------------------------------------------------------------- 6c. the traitors' deadline
 savepoint s6c;
 select set_config('t.g', tests.make_game(8)::text, false);

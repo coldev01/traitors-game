@@ -96,7 +96,7 @@ const FRIENDLY = [
   [/people_email_key|people.*email.*already exists|already registered/i, 'That email is already registered. Sign in instead.'],
   [/people_name_ok/i, 'Names must be 1 to 40 characters, with no line breaks.'],
   [/event not open/i, 'That choice has closed or already been locked in.'],
-  [/recruitment not available/i, 'You can only recruit when two or fewer traitors are left.'],
+  [/recruitment not available/i, 'You can only recruit when two or fewer traitors are left, and not on the last murder.'],
   [/invalid target/i, 'You cannot choose that player.'],
   [/not allowed/i, 'You are not allowed to do that.'],
   [/no offer/i, 'There is no offer to answer any more.'],
@@ -251,7 +251,7 @@ function eventPanel(e) {
   }
   if (S.roles[me.id] !== 'traitor') return '';
   const traitorsLeft = S.players.filter(p => p.alive && S.roles[p.id] === 'traitor').length;
-  const canRecruit = traitorsLeft <= 2;
+  const canRecruit = traitorsLeft <= 2 && S.players.filter(p => p.alive).length > 7; // never on the last murder
   const picked = mine?.target && S.players.find(p => p.id === mine.target);
   const team = (S.picks[e.id] ?? []).map(k => `${esc(name(k.player_id))} → ${esc(k.target_id ? `${k.kind === 'recruit' ? 'recruit ' : ''}${name(k.target_id)}` : 'nobody')}`).join(', ');
   const lock = S.locks[e.id];
@@ -290,7 +290,7 @@ function voteView(e) {
 function murderView(e) {
   const me = S.me, sel = S.voteSel, kind = S.voteKind;
   const targets = S.players.filter(p => p.alive && S.roles[p.id] !== 'traitor');
-  const canRecruit = S.players.filter(p => p.alive && S.roles[p.id] === 'traitor').length <= 2;
+  const canRecruit = S.players.filter(p => p.alive && S.roles[p.id] === 'traitor').length <= 2 && S.players.filter(p => p.alive).length > 7;
   const picked = targets.find(p => p.id === sel);
   const verb = kind === 'recruit' ? 'Recruit' : 'Murder';
   const clock = traitorClock(e);

@@ -401,6 +401,13 @@ begin
   perform lock_murder(p_event, false);
 end $$;
 
+-- Recruiting needs 2 or fewer traitors, and is never allowed on the last murder: with 7 or fewer alive the next banishment
+-- opens with 6 or fewer and is the final one, so a recruit (who removes nobody) would stop the game ending on schedule.
+create or replace function recruiting_open(p_game uuid) returns boolean language sql stable security definer set search_path = public as $$
+  select (select count(*) from players p join roles r on r.player_id = p.id where p.game_id = p_game and p.alive and r.role = 'traitor') <= 2
+     and (select count(*) from players where game_id = p_game and alive) > 7
+$$;
+
 create or replace function pick_recruit(p_event uuid, p_target uuid) returns void language plpgsql security definer set search_path = public as $$
 declare ev events; me uuid;
 begin
@@ -414,8 +421,7 @@ begin
   if me is null or not is_traitor(ev.game_id) or not (select alive from players where id = me) then
     raise exception 'not allowed';
   end if;
-  if (select count(*) from players p join roles r on r.player_id = p.id
-      where p.game_id = ev.game_id and p.alive and r.role = 'traitor') > 2 then
+  if not recruiting_open(ev.game_id) then
     raise exception 'recruitment not available';
   end if;
   if not exists (
@@ -456,7 +462,7 @@ begin
     return;
   end if;
   -- Traitors may have grown back past the limit since they picked, so re-check.
-  if v_kind = 'recruit' and v_n > 2 then v_kind := 'kill'; v_target := null; end if;
+  if v_kind = 'recruit' and not recruiting_open(ev.game_id) then v_kind := 'kill'; v_target := null; end if;
   insert into murder_locks (event_id, game_id, kind, target_id) values (p_event, ev.game_id, v_kind, v_target);
   if v_kind = 'recruit' then
     update roles set role = 'traitor' where player_id = v_target;
@@ -1225,7 +1231,7 @@ begin
 end $$;
 
 revoke execute on function slack_post(text, boolean) from public, anon, authenticated;
-revoke execute on function vote_breakdown(uuid) from public, anon, authenticated;
+revoke execute on function vote_breakdown(uuid), recruiting_open(uuid) from public, anon, authenticated;
 revoke execute on function gm_set_slack(text), gm_slack_test() from public, anon;
 grant execute on function gm_set_slack(text), gm_slack_test() to authenticated;
 
