@@ -717,7 +717,7 @@ begin
       update games set phase = 'endgame' where id = ev.game_id;
       insert into events (game_id, kind, opens_at, closes_at, reveals_at, status, untimed)
       values (ev.game_id, 'endgame', t, t + interval '10 years', t + interval '10 years', 'open', true);
-      perform slack_post('The end game vote is open. Everyone alive chooses: end the game, or keep playing. There is no deadline: it closes when everyone has answered.', true);
+      perform slack_post('The end game vote is open. Everyone alive chooses: end the game, or keep playing. If everyone ends it, the game is over. If anyone keeps playing, there is one more banishment and then this vote again, until two are left. There is no deadline: it closes when everyone has answered.', true);
     end;
   end if;
 end $$;
