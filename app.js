@@ -438,6 +438,13 @@ function traitorsStep() {
     <div class="gm-actions"><button class="ghost" data-act="lobbyback">Back</button><button data-act="start" ${tooMany ? 'disabled' : ''}>Start game</button></div>`;
 }
 
+// An away player stays in the game, but votes with no deadline stop waiting for their answer.
+function awayCard() {
+  const alive = S.players.filter(p => p.alive);
+  return `<div class="dash-item"><b>Away players</b><p class="muted">Tick someone who can't take part for now. End game and final banishment votes stop waiting for them. They stay in the game and can still be banished.</p>
+    ${alive.map(p => `<label class="pick"><input type="checkbox" data-act="away" data-player="${esc(p.id)}" ${p.away ? 'checked' : ''}> ${esc(p.display_name)}</label>`).join('')}</div>`;
+}
+
 function dashboard() {
   const d = S.dash;
   if (!d || S.game.status !== 'active') return '';
@@ -478,7 +485,7 @@ function dashboard() {
     <div>${items || '<p class="muted">Nothing is scheduled.</p>'}${turnout}</div>
     <div><div class="dash-item"><b>Delay the whole game</b><p class="muted">Moves every event still to come, for a holiday or an outage.</p>
       <div class="row"><button class="ghost" data-act="shift" data-by="1 day">Delay a day</button>
-      <button class="ghost" data-act="shift" data-by="2 days">Delay 2 days</button></div></div></div></div></div>`;
+      <button class="ghost" data-act="shift" data-by="2 days">Delay 2 days</button></div></div>${awayCard()}</div></div></div>`;
 }
 
 // Everything, including roles and picks. Hidden until asked for so the GM never spoils themself by accident.
@@ -718,6 +725,7 @@ const actions = {
   lobbynext: () => { S.lobbyStep = 'traitors'; render(); },
   lobbyback: () => { S.lobbyStep = 'players'; render(); },
   traitor: el => call('gm_set_traitor', { p_game: S.game.id, p_user: el.dataset.user, p_on: el.checked }),
+  away: el => call('gm_set_away', { p_player: el.dataset.player, p_away: el.checked }),
   toggle: el => call('gm_set_player', { p_game: S.game.id, p_user: el.dataset.user, p_in: el.checked }),
   logout: () => sb.auth.signOut().then(refresh),
   create: () => { S.lobbyStep = 'players'; return call('create_game'); },

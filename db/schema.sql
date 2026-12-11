@@ -23,6 +23,8 @@ create table if not exists players (
   alive boolean not null default true,
   unique (game_id, user_id)
 );
+-- An away player stays alive and can still win, lose or be banished, but untimed votes stop waiting for their answer.
+alter table players add column if not exists away boolean not null default false;
 
 create table if not exists roles (
   player_id uuid primary key references players on delete cascade,
@@ -324,7 +326,7 @@ begin
   perform pg_advisory_xact_lock(727001);
   select * into ev from events where id = p_event;
   if ev.status <> 'open' then return; end if;
-  if not exists (select 1 from players p where p.game_id = ev.game_id and p.alive and not exists (
+  if not exists (select 1 from players p where p.game_id = ev.game_id and p.alive and not p.away and not exists (
         select 1 from actions a where a.event_id = p_event and a.player_id = p.id
           and (a.target_id is not null or a.end_vote is not null))) then
     update events set closes_at = now(), reveals_at = now() where id = p_event;
@@ -585,10 +587,10 @@ begin
   select * into ev from events where id = p_event for no key update; -- not 'for update': that would block on a voter's insert
   if ev.status <> 'open' then return; end if; -- another run already closed it
   if ev.kind = 'endgame' then
-    -- accepted means "everyone alive chose to end it"; no answer counts as keep playing.
+    -- accepted means "everyone alive and present chose to end it"; no answer counts as keep playing, except from an away player.
     insert into event_results (event_id, game_id, target_id, kind, accepted)
     values (p_event, ev.game_id, null, 'kill', not exists (
-      select 1 from players p where p.game_id = ev.game_id and p.alive
+      select 1 from players p where p.game_id = ev.game_id and p.alive and not p.away
         and not exists (select 1 from actions a where a.event_id = p_event and a.player_id = p.id and a.end_vote is true)));
     update events set status = 'closed' where id = p_event;
     return;
@@ -812,7 +814,7 @@ begin
     update events set reminded_morning = true, reminded = reminded or e.closes_at - interval '1 hour' <= p_now where id = e.id;
     select g.tz into tz from games g where g.id = e.game_id;
     select string_agg(p.display_name, ', ' order by p.display_name) into v_names from players p
-    where p.game_id = e.game_id and p.alive
+    where p.game_id = e.game_id and p.alive and not p.away
       and not exists (select 1 from actions a where a.event_id = e.id and a.player_id = p.id);
     if v_names is not null then
       perform slack_post(format('Reminder: the banishment vote closes %s. Still to vote: %s.',
@@ -830,7 +832,7 @@ begin
            order by ev.opens_at loop
     update events set nudged_at = p_now where id = e.id;
     select string_agg(p.display_name, ', ' order by p.display_name) into v_names from players p
-    where p.game_id = e.game_id and p.alive
+    where p.game_id = e.game_id and p.alive and not p.away
       and not exists (select 1 from actions a where a.event_id = e.id and a.player_id = p.id
                       and (a.target_id is not null or a.end_vote is not null));
     if v_names is not null then
@@ -1091,12 +1093,12 @@ begin
         'id', e.id, 'kind', e.kind, 'status', e.status, 'untimed', e.untimed,
         'opens_at', e.opens_at, 'closes_at', e.closes_at, 'reveals_at', e.reveals_at,
         'picks_close_at', e.picks_close_at, 'locked', exists (select 1 from murder_locks l where l.event_id = e.id),
-        'voters', case when e.kind <> 'murder' then (select count(*) from players p where p.game_id = e.game_id and p.alive) end,
+        'voters', case when e.kind <> 'murder' then (select count(*) from players p where p.game_id = e.game_id and p.alive and not p.away) end,
         'voted', case when e.kind <> 'murder' then
-          (select count(*) from actions a join players p on p.id = a.player_id where a.event_id = e.id and p.alive) end,
+          (select count(*) from actions a join players p on p.id = a.player_id where a.event_id = e.id and p.alive and not p.away) end,
         'not_voted', case when e.kind <> 'murder' and e.status = 'open' then coalesce((
           select jsonb_agg(p.display_name order by p.display_name) from players p
-          where p.game_id = e.game_id and p.alive
+          where p.game_id = e.game_id and p.alive and not p.away
             and not exists (select 1 from actions a where a.event_id = e.id and a.player_id = p.id)), '[]') end,
         'traitors', case when e.kind = 'murder' then
           (select count(*) from players p join roles r on r.player_id = p.id
@@ -1116,6 +1118,27 @@ end $$;
 
 revoke execute on function gm_dashboard(uuid) from public, anon;
 grant execute on function gm_dashboard(uuid) to authenticated;
+
+-- Marks a living player as away (or back). Open untimed votes are settled straight away, since the away player may have
+-- been the only one holding one up.
+create or replace function gm_set_away(p_player uuid, p_away boolean) returns void language plpgsql security definer set search_path = public as $$
+declare pl players; e events;
+begin
+  if not is_admin() then raise exception 'admin only'; end if;
+  select * into pl from players where id = p_player;
+  if pl.id is null or not pl.alive then raise exception 'That player is not alive in a game'; end if;
+  if (select status from games where id = pl.game_id) <> 'active' then raise exception 'The game is not running'; end if;
+  if p_away and not exists (select 1 from players where game_id = pl.game_id and alive and not away and id <> p_player) then
+    raise exception 'Someone has to be present';
+  end if;
+  update players set away = p_away where id = p_player;
+  for e in select * from events where game_id = pl.game_id and status = 'open' and untimed loop
+    perform settle_untimed(e.id);
+  end loop;
+end $$;
+
+revoke execute on function gm_set_away(uuid, boolean) from public, anon;
+grant execute on function gm_set_away(uuid, boolean) to authenticated;
 
 -- Delay everything still to come, e.g. a holiday or an outage. Open windows get longer, scheduled ones start later,
 -- closed ones reveal later. Already-sent reminders are re-armed so the new deadline gets its own.
@@ -1157,7 +1180,7 @@ begin
   end if;
   if not exists (select 1 from app_config where key = 'slack_webhook') then raise exception 'No Slack webhook is set'; end if;
   select string_agg(p.display_name, ', ' order by p.display_name) into v_names from players p
-  where p.game_id = ev.game_id and p.alive
+  where p.game_id = ev.game_id and p.alive and not p.away
     and not exists (select 1 from actions a where a.event_id = ev.id and a.player_id = p.id);
   if v_names is null then raise exception 'Everyone has already voted'; end if;
   select tz into v_tz from games where id = ev.game_id;

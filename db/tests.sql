@@ -1332,5 +1332,68 @@ select tests.eq((select target_id from recruit_offers where event_id = '00000000
 select tests.ok((select kind = 'kill' and target_id is null from event_results where event_id = '00000000-0000-0000-0000-0000000000f3'), 'the public row now looks like a quiet round');
 rollback to savepoint s17d;
 
+-- an away player is skipped by untimed votes: they stay alive but nobody waits for their answer
+savepoint s19a;
+select set_config('t.g', tests.make_game(6)::text, false);
+select tests.set_traitors(tests.g(), array['a', 'b']);
+update games set phase = 'endgame' where id = tests.g();
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, untimed) values
+  ('00000000-0000-0000-0000-0000000000a1', tests.g(), 'endgame', now() - interval '1 hour', now() + interval '10 years', now() + interval '10 years', 'open', true);
+select tests.act_as('c');
+select tests.throws(format($$select gm_set_away(%L, true)$$, tests.pid(tests.g(), 'f')), 'admin only', 'only the GM can mark someone away');
+select tests.reset();
+-- everyone present answers "end", then the GM marks the last one away: the vote closes at once
+select tests.endgame_all('00000000-0000-0000-0000-0000000000a1', array['a', 'b', 'c', 'd', 'e'], true);
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000a1'), 'open', 'waiting for f');
+select tests.act_as('gm');
+select tests.eq((select jsonb_array_length(e -> 'not_voted') from jsonb_array_elements(gm_dashboard(tests.g()) -> 'events') e where e ->> 'kind' = 'endgame'), 1, 'the GM sees f as still to answer');
+select gm_set_away(tests.pid(tests.g(), 'f'), true);
+select tests.eq((select jsonb_array_length(e -> 'not_voted') from jsonb_array_elements(gm_dashboard(tests.g()) -> 'events') e where e ->> 'kind' = 'endgame'), 0, 'an away player is not listed as still to answer');
+select tests.reset();
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000a1'), 'revealed', 'marking the last holdout away closes the vote');
+select tests.eq((select revealing from games where id = tests.g()), true, 'everyone present chose to end it, so the game ends');
+select tests.eq((select alive from players where id = tests.pid(tests.g(), 'f')), true, 'away does not remove the player');
+rollback to savepoint s19a;
+
+-- an away player's silence is not "keep playing", but a present "keep playing" still is
+savepoint s19b;
+select set_config('t.g', tests.make_game(6)::text, false);
+select tests.set_traitors(tests.g(), array['a', 'b']);
+update games set phase = 'endgame' where id = tests.g();
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, untimed) values
+  ('00000000-0000-0000-0000-0000000000a2', tests.g(), 'endgame', now() - interval '1 hour', now() + interval '10 years', now() + interval '10 years', 'open', true);
+select tests.act_as('gm');
+select gm_set_away(tests.pid(tests.g(), 'f'), true);
+select tests.reset();
+select tests.endgame_all('00000000-0000-0000-0000-0000000000a2', array['a', 'b', 'c', 'd'], true);
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000a2'), 'open', 'still waits for present players');
+select tests.endgame_all('00000000-0000-0000-0000-0000000000a2', array['e'], false);
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000a2'), 'revealed', 'closes without f');
+select tests.eq((select revealing from games where id = tests.g()), false, 'one present "keep playing" means the game goes on');
+select tests.eq((select count(*) from events where game_id = tests.g() and kind = 'banishment' and status = 'open' and untimed), 1::bigint, 'another banishment opens');
+-- the away player is still a valid target, and the banishment waits only for the present
+select tests.vote_all((select id from events where game_id = tests.g() and kind = 'banishment' and status = 'open'), array['a', 'b', 'c', 'd'], 'f');
+select tests.eq((select status from events where game_id = tests.g() and kind = 'banishment' order by opens_at desc limit 1), 'open', 'banishment waits for e');
+select tests.vote_all((select id from events where game_id = tests.g() and kind = 'banishment' and status = 'open'), array['e'], 'f');
+select tests.eq((select alive from players where id = tests.pid(tests.g(), 'f')), false, 'an away player can still be banished');
+rollback to savepoint s19b;
+
+-- only a living player can be marked away, and someone must stay present
+savepoint s19c;
+select set_config('t.g', tests.make_game(6)::text, false);
+select tests.set_traitors(tests.g(), array['a', 'b']);
+update players set alive = false where id = tests.pid(tests.g(), 'e');
+select tests.act_as('gm');
+select tests.throws(format($$select gm_set_away(%L, true)$$, tests.pid(tests.g(), 'e')), 'not alive', 'a player who is out cannot be marked away');
+select gm_set_away(tests.pid(tests.g(), 'a'), true);
+select gm_set_away(tests.pid(tests.g(), 'b'), true);
+select gm_set_away(tests.pid(tests.g(), 'c'), true);
+select gm_set_away(tests.pid(tests.g(), 'd'), true);
+select tests.throws(format($$select gm_set_away(%L, true)$$, tests.pid(tests.g(), 'f')), 'present', 'the last present player cannot be marked away');
+select gm_set_away(tests.pid(tests.g(), 'a'), false);
+select tests.reset();
+select tests.eq((select away from players where id = tests.pid(tests.g(), 'a')), false, 'an away player can be brought back');
+rollback to savepoint s19c;
+
 rollback;
 select 'all tests passed' as result;
