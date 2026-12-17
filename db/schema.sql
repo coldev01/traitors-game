@@ -154,6 +154,18 @@ alter table players add column if not exists revealed boolean not null default f
 alter table players add column if not exists revealed_at timestamptz;
 alter table players add column if not exists role_public boolean not null default true;
 alter table actions add column if not exists end_vote boolean;
+-- A tied final banishment is settled by a chest pick instead of a coin flip: the tied players each choose a chest and
+-- one holds a shield. tied is who is still in the pick (null when there is no tie); tie_note is the public story.
+alter table events add column if not exists tied uuid[];
+alter table events add column if not exists tie_note text;
+create table if not exists chest_picks (
+  event_id uuid not null references events on delete cascade,
+  player_id uuid not null references players on delete cascade,
+  chest int not null,
+  primary key (event_id, player_id),
+  unique (event_id, chest)
+);
+alter table chest_picks enable row level security;
 -- Without these, deleting a game that has votes or chat fails: the cascade removes players but these rows still point at them.
 alter table actions drop constraint if exists actions_target_id_fkey, add constraint actions_target_id_fkey foreign key (target_id) references players on delete set null;
 alter table event_results drop constraint if exists event_results_target_id_fkey, add constraint event_results_target_id_fkey foreign key (target_id) references players on delete set null;
@@ -326,6 +338,15 @@ begin
   perform pg_advisory_xact_lock(727001);
   select * into ev from events where id = p_event;
   if ev.status <> 'open' then return; end if;
+  -- During a chest pick the only answers that matter are the tied players' chests.
+  if ev.tied is not null then
+    if not exists (select 1 from players p where p.id = any(ev.tied) and p.alive and not p.away and not exists (
+          select 1 from chest_picks c where c.event_id = p_event and c.player_id = p.id)) then
+      update events set closes_at = now(), reveals_at = now() where id = p_event;
+      perform advance_games();
+    end if;
+    return;
+  end if;
   if not exists (select 1 from players p where p.game_id = ev.game_id and p.alive and not p.away and not exists (
         select 1 from actions a where a.event_id = p_event and a.player_id = p.id
           and (a.target_id is not null or a.end_vote is not null))) then
@@ -351,7 +372,7 @@ begin
   -- Lock first, before touching any event row: taking it after a row lock can deadlock with advance_games.
   perform pg_advisory_xact_lock(727001);
   select * into ev from events where id = p_event;
-  if ev.id is null or ev.kind <> 'banishment' or ev.status <> 'open' or now() >= ev.closes_at then
+  if ev.id is null or ev.kind <> 'banishment' or ev.status <> 'open' or now() >= ev.closes_at or ev.tied is not null then
     raise exception 'event not open';
   end if;
   me := my_player(ev.game_id);
@@ -379,6 +400,32 @@ begin
   on conflict (event_id, player_id) do update set end_vote = excluded.end_vote, created_at = now();
   perform settle_untimed(p_event);
 end $$;
+
+create or replace function cast_chest(p_event uuid, p_chest int) returns void language plpgsql security definer set search_path = public as $$
+declare ev events; me uuid;
+begin
+  perform pg_advisory_xact_lock(727001);
+  select * into ev from events where id = p_event;
+  if ev.id is null or ev.kind <> 'banishment' or ev.status <> 'open' or ev.tied is null then raise exception 'event not open'; end if;
+  me := my_player(ev.game_id);
+  if me is null or not (me = any(ev.tied)) then raise exception 'not allowed'; end if;
+  if p_chest is null or p_chest < 1 or p_chest > cardinality(ev.tied) then raise exception 'invalid chest'; end if;
+  if exists (select 1 from chest_picks where event_id = p_event and player_id = me) then raise exception 'You have already chosen a chest'; end if;
+  if exists (select 1 from chest_picks where event_id = p_event and chest = p_chest) then raise exception 'That chest is taken'; end if;
+  insert into chest_picks (event_id, player_id, chest) values (p_event, me, p_chest);
+  perform settle_untimed(p_event);
+end $$;
+
+-- Which chests are taken and which one is mine. Who took the others stays hidden until the shield is revealed.
+create or replace function my_chests(p_event uuid) returns jsonb language sql stable security definer set search_path = public as $$
+  select jsonb_build_object(
+    'taken', coalesce((select jsonb_agg(c.chest order by c.chest) from chest_picks c where c.event_id = e.id), '[]'),
+    'mine', (select c.chest from chest_picks c join players p on p.id = c.player_id where c.event_id = e.id and p.user_id = auth.uid()))
+  from events e where e.id = p_event and in_game(e.game_id)
+$$;
+
+revoke execute on function cast_chest(uuid, int), my_chests(uuid) from public, anon;
+grant execute on function cast_chest(uuid, int), my_chests(uuid) to authenticated;
 
 create or replace function pick_victim(p_event uuid, p_target uuid) returns void language plpgsql security definer set search_path = public as $$
 declare ev events; me uuid;
@@ -579,10 +626,66 @@ begin
   for r in select id from players where game_id = p_game and alive and not revealed loop perform do_reveal(r); end loop;
 end $$;
 
+-- Called when a final (untimed) banishment is ready to close. A tie at the top opens a chest pick between the tied
+-- players and the event stays open: waiting = true. Once they have all chosen (or are away), a random chest holds the
+-- shield and its holder is safe; with more than two tied, the rest pick again until two are left. resolved = true
+-- means target is the player who is out. All false means there was no tie and the normal count applies.
+create or replace function tiebreak_step(p_event uuid, out waiting boolean, out resolved boolean, out target uuid)
+language plpgsql security definer set search_path = public as $$
+declare ev events; v_tied uuid[]; k int; v_shield int; v_saved uuid; v_picks text; v_note text; v_names text;
+begin
+  waiting := false; resolved := false;
+  select * into ev from events where id = p_event;
+  if ev.tied is null then
+    with c as (select a.target_id, count(*) n from actions a
+               join players voter on voter.id = a.player_id and voter.alive
+               join players t on t.id = a.target_id and t.alive
+               where a.event_id = p_event and a.target_id is not null group by a.target_id)
+    select array_agg(target_id) into v_tied from c where n = (select max(n) from c);
+    if coalesce(cardinality(v_tied), 0) < 2 then return; end if;
+    update events set tied = v_tied, closes_at = now() + interval '10 years', reveals_at = now() + interval '10 years' where id = p_event;
+    select string_agg(display_name, ' and ' order by display_name) into v_names from players where id = any(v_tied);
+    perform slack_post(format('The banishment vote is tied between %s. They each choose a chest, and the one who finds the shield is safe. Open the app to choose a chest.', v_names), true);
+    waiting := true; return;
+  end if;
+
+  select array_agg(id) into v_tied from players where id = any(ev.tied) and alive;
+  k := coalesce(cardinality(v_tied), 0);
+  if k < 2 then
+    -- Someone was removed while the pick was open: with fewer than two there is nothing to pick between.
+    update events set tied = null where id = p_event;
+    return;
+  end if;
+  -- Anyone who did not choose (away) gets one of the chests left over.
+  insert into chest_picks (event_id, player_id, chest)
+  select p_event, u.id, f.chest
+  from (select un.id, row_number() over (order by random()) rn from unnest(v_tied) un(id)
+        where not exists (select 1 from chest_picks c where c.event_id = p_event and c.player_id = un.id)) u
+  join (select g.chest, row_number() over (order by random()) rn from generate_series(1, k) g(chest)
+        where not exists (select 1 from chest_picks c where c.event_id = p_event and c.chest = g.chest)) f using (rn);
+
+  v_shield := 1 + floor(random() * k)::int;
+  select player_id into v_saved from chest_picks where event_id = p_event and chest = v_shield;
+  select string_agg(format('%s chose chest %s', p.display_name, c.chest), ', ' order by c.chest) into v_picks
+  from chest_picks c join players p on p.id = c.player_id where c.event_id = p_event;
+  v_note := format('%s. The shield was in chest %s, so %s is safe.', v_picks, v_shield, (select display_name from players where id = v_saved));
+  if k > 2 then
+    update events set tied = array_remove(v_tied, v_saved), tie_note = concat_ws(E'\n', tie_note, v_note),
+      closes_at = now() + interval '10 years', reveals_at = now() + interval '10 years' where id = p_event;
+    delete from chest_picks where event_id = p_event;
+    perform slack_post(v_note || ' The others choose again.', true);
+    waiting := true; return;
+  end if;
+  select id into target from unnest(v_tied) id where id <> v_saved;
+  update events set tie_note = concat_ws(E'\n', tie_note, v_note || format(' %s is out.', (select display_name from players where id = target)))
+  where id = p_event;
+  resolved := true;
+end $$;
+
 -- Dead voters and dead targets are filtered here, not at cast time, because a murder is only
 -- applied at its reveal: a vote cast before then must be discarded once the voter is dead.
 create or replace function close_event(p_event uuid) returns void language plpgsql security definer set search_path = public as $$
-declare ev events; v_target uuid; v_kind text;
+declare ev events; v_target uuid; v_kind text; v_wait boolean; v_resolved boolean := false;
 begin
   select * into ev from events where id = p_event for no key update; -- not 'for update': that would block on a voter's insert
   if ev.status <> 'open' then return; end if; -- another run already closed it
@@ -604,6 +707,11 @@ begin
     end if;
     if not exists (select 1 from players where id = v_target and alive) then v_target := null; end if;
   else
+    if ev.kind = 'banishment' and ev.untimed then
+      select * into v_wait, v_resolved, v_target from tiebreak_step(p_event);
+      if v_wait then return; end if; -- a chest pick is under way: stay open
+    end if;
+    if not v_resolved then
     select a.target_id into v_target
     from actions a
     join players voter on voter.id = a.player_id and voter.alive
@@ -612,6 +720,7 @@ begin
     group by a.target_id
     order by count(*) desc, random()
     limit 1;
+    end if;
   end if;
   insert into event_results (event_id, game_id, target_id, kind) values (p_event, ev.game_id, v_target, 'kill');
   update events set status = 'closed' where id = p_event;
@@ -642,9 +751,9 @@ end $$;
 -- the GM skipped the round) so nothing is announced. Must run before the result is applied: the banished
 -- player is marked dead there, and their votes would otherwise drop out.
 create or replace function vote_breakdown(p_event uuid) returns text language plpgsql stable security definer set search_path = public as $$
-declare v_game uuid; v_lines text; v_top int; v_tied text; v_missing text; v_out text;
+declare v_game uuid; v_lines text; v_top int; v_tied text; v_missing text; v_out text; v_note text;
 begin
-  select game_id into v_game from events where id = p_event;
+  select game_id, tie_note into v_game, v_note from events where id = p_event;
   select string_agg(format('• %s: %s (%s)', tname, cnt, voters), E'\n' order by cnt desc, tname), max(cnt)
   into v_lines, v_top
   from (select t.display_name as tname, count(*) as cnt, string_agg(voter.display_name, ', ' order by voter.display_name) as voters
@@ -671,7 +780,8 @@ begin
 
   return 'Votes:' || E'\n' || v_lines
     || case when v_tied like '% and %' then E'\n' || format('Tie on %s vote%s between %s.', v_top, case when v_top = 1 then '' else 's' end, v_tied)
-         || case when v_out is not null then format(' The game flipped a coin and %s is out.', v_out) else ' Decided at random.' end else '' end
+         || case when v_note is not null then E'\n' || v_note
+                 when v_out is not null then format(' The game flipped a coin and %s is out.', v_out) else ' Decided at random.' end else '' end
     || case when v_missing is not null then E'\n' || 'Did not vote: ' || v_missing || '.' else '' end;
 end $$;
 
@@ -833,8 +943,9 @@ begin
     update events set nudged_at = p_now where id = e.id;
     select string_agg(p.display_name, ', ' order by p.display_name) into v_names from players p
     where p.game_id = e.game_id and p.alive and not p.away
-      and not exists (select 1 from actions a where a.event_id = e.id and a.player_id = p.id
-                      and (a.target_id is not null or a.end_vote is not null));
+      and case when e.tied is null then not exists (select 1 from actions a where a.event_id = e.id and a.player_id = p.id
+                      and (a.target_id is not null or a.end_vote is not null))
+               else p.id = any(e.tied) and not exists (select 1 from chest_picks c where c.event_id = e.id and c.player_id = p.id) end;
     if v_names is not null then
       perform slack_post(format('Reminder: the %s vote is still open and closes when everyone has answered. Still to answer: %s.',
                                 case e.kind when 'endgame' then 'end game' else 'final banishment' end, v_names), true);
@@ -1099,7 +1210,8 @@ begin
         'not_voted', case when e.kind <> 'murder' and e.status = 'open' then coalesce((
           select jsonb_agg(p.display_name order by p.display_name) from players p
           where p.game_id = e.game_id and p.alive and not p.away
-            and not exists (select 1 from actions a where a.event_id = e.id and a.player_id = p.id)), '[]') end,
+            and case when e.tied is null then not exists (select 1 from actions a where a.event_id = e.id and a.player_id = p.id)
+                     else p.id = any(e.tied) and not exists (select 1 from chest_picks c where c.event_id = e.id and c.player_id = p.id) end), '[]') end,
         'traitors', case when e.kind = 'murder' then
           (select count(*) from players p join roles r on r.player_id = p.id
            where p.game_id = e.game_id and p.alive and r.role = 'traitor') end,

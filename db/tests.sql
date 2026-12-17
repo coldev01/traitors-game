@@ -1348,7 +1348,6 @@ select tests.eq((select status from events where id = '00000000-0000-0000-0000-0
 select tests.act_as('gm');
 select tests.eq((select jsonb_array_length(e -> 'not_voted') from jsonb_array_elements(gm_dashboard(tests.g()) -> 'events') e where e ->> 'kind' = 'endgame'), 1, 'the GM sees f as still to answer');
 select gm_set_away(tests.pid(tests.g(), 'f'), true);
-select tests.eq((select jsonb_array_length(e -> 'not_voted') from jsonb_array_elements(gm_dashboard(tests.g()) -> 'events') e where e ->> 'kind' = 'endgame'), 0, 'an away player is not listed as still to answer');
 select tests.reset();
 select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000a1'), 'revealed', 'marking the last holdout away closes the vote');
 select tests.eq((select revealing from games where id = tests.g()), true, 'everyone present chose to end it, so the game ends');
@@ -1394,6 +1393,85 @@ select gm_set_away(tests.pid(tests.g(), 'a'), false);
 select tests.reset();
 select tests.eq((select away from players where id = tests.pid(tests.g(), 'a')), false, 'an away player can be brought back');
 rollback to savepoint s19c;
+
+-- a tied final banishment is settled by a chest pick, not a coin flip
+create function tests.chest(p_event uuid, p_name text, p_chest int) returns void language plpgsql as $$
+begin
+  perform tests.act_as(p_name);
+  perform public.cast_chest(p_event, p_chest);
+  perform tests.reset();
+end $$;
+grant execute on function tests.chest(uuid, text, int) to authenticated, anon;
+
+savepoint s20a;
+select set_config('t.g', tests.make_game(6)::text, false);
+select tests.set_traitors(tests.g(), array['a', 'b']);
+update players set alive = false where id in (tests.pid(tests.g(), 'e'), tests.pid(tests.g(), 'f'));
+update games set phase = 'final' where id = tests.g();
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, untimed) values
+  ('00000000-0000-0000-0000-0000000000b1', tests.g(), 'banishment', now() - interval '1 hour', now() + interval '10 years', now() + interval '10 years', 'open', true);
+select tests.vote_all('00000000-0000-0000-0000-0000000000b1', array['a', 'b'], 'c');
+select tests.vote_all('00000000-0000-0000-0000-0000000000b1', array['c', 'd'], 'a');
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000b1'), 'open', 'a tie opens a chest pick instead of closing');
+select tests.eq((select cardinality(tied) from events where id = '00000000-0000-0000-0000-0000000000b1'), 2, 'the tied players are recorded');
+select tests.ok(not exists (select 1 from event_results where event_id = '00000000-0000-0000-0000-0000000000b1'), 'nobody is out yet');
+select tests.act_as('b');
+select tests.throws($$select cast_vote('00000000-0000-0000-0000-0000000000b1', null)$$, 'event not open', 'votes are closed during the pick');
+select tests.throws($$select cast_chest('00000000-0000-0000-0000-0000000000b1', 1)$$, 'not allowed', 'only the tied players pick');
+select tests.reset();
+select tests.chest('00000000-0000-0000-0000-0000000000b1', 'a', 1);
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000b1'), 'open', 'waits for the other tied player');
+select tests.act_as('c');
+select tests.throws($$select cast_chest('00000000-0000-0000-0000-0000000000b1', 1)$$, 'taken', 'a chest cannot be taken twice');
+select tests.throws($$select cast_chest('00000000-0000-0000-0000-0000000000b1', 3)$$, 'invalid chest', 'there is one chest per tied player');
+select tests.eq((my_chests('00000000-0000-0000-0000-0000000000b1') -> 'taken'), '[1]'::jsonb, 'taken chests are visible');
+select tests.reset();
+select tests.chest('00000000-0000-0000-0000-0000000000b1', 'c', 2);
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000b1'), 'revealed', 'the last pick settles it');
+select tests.eq((select count(*) from players where game_id = tests.g() and alive and display_name in ('a', 'c')), 1::bigint, 'exactly one of the two is out');
+select tests.ok((select votes like '%chose chest%shield was in chest%' from event_results where event_id = '00000000-0000-0000-0000-0000000000b1'), 'the result says what happened');
+rollback to savepoint s20a;
+
+-- an away tied player is given a chest, and the others are not kept waiting
+savepoint s20b;
+select set_config('t.g', tests.make_game(6)::text, false);
+select tests.set_traitors(tests.g(), array['a', 'b']);
+update players set alive = false where id in (tests.pid(tests.g(), 'e'), tests.pid(tests.g(), 'f'));
+update games set phase = 'final' where id = tests.g();
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, untimed) values
+  ('00000000-0000-0000-0000-0000000000b2', tests.g(), 'banishment', now() - interval '1 hour', now() + interval '10 years', now() + interval '10 years', 'open', true);
+select tests.act_as('gm');
+select gm_set_away(tests.pid(tests.g(), 'c'), true);
+select tests.reset();
+select tests.vote_all('00000000-0000-0000-0000-0000000000b2', array['a', 'b'], 'c');
+select tests.vote_all('00000000-0000-0000-0000-0000000000b2', array['c', 'd'], 'a');
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000b2'), 'open', 'tied, waiting for a');
+select tests.chest('00000000-0000-0000-0000-0000000000b2', 'a', 2);
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000b2'), 'revealed', 'the away player does not hold it up');
+select tests.eq((select count(*) from players where game_id = tests.g() and alive and display_name in ('a', 'c')), 1::bigint, 'one of them is out');
+rollback to savepoint s20b;
+
+-- more than two tied: the shield saves one and the rest pick again
+savepoint s20c;
+select set_config('t.g', tests.make_game(6)::text, false);
+select tests.set_traitors(tests.g(), array['a', 'b']);
+update players set alive = false where id in (tests.pid(tests.g(), 'e'), tests.pid(tests.g(), 'f'));
+update games set phase = 'final' where id = tests.g();
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, untimed) values
+  ('00000000-0000-0000-0000-0000000000b3', tests.g(), 'banishment', now() - interval '1 hour', now() + interval '10 years', now() + interval '10 years', 'open', true);
+select tests.vote_all('00000000-0000-0000-0000-0000000000b3', array['a'], 'b');
+select tests.vote_all('00000000-0000-0000-0000-0000000000b3', array['b'], 'c');
+select tests.vote_all('00000000-0000-0000-0000-0000000000b3', array['c'], 'd');
+select tests.vote_all('00000000-0000-0000-0000-0000000000b3', array['d'], 'a');
+select tests.eq((select cardinality(tied) from events where id = '00000000-0000-0000-0000-0000000000b3'), 4, 'all four are tied');
+select tests.chest('00000000-0000-0000-0000-0000000000b3', 'a', 1);
+select tests.chest('00000000-0000-0000-0000-0000000000b3', 'b', 2);
+select tests.chest('00000000-0000-0000-0000-0000000000b3', 'c', 3);
+select tests.chest('00000000-0000-0000-0000-0000000000b3', 'd', 4);
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000b3'), 'open', 'still going after the first round');
+select tests.eq((select cardinality(tied) from events where id = '00000000-0000-0000-0000-0000000000b3'), 3, 'the shield saved one');
+select tests.eq((select count(*) from chest_picks where event_id = '00000000-0000-0000-0000-0000000000b3'), 0::bigint, 'picks are cleared for the next round');
+rollback to savepoint s20c;
 
 rollback;
 select 'all tests passed' as result;

@@ -61,7 +61,7 @@ async function loadGame() {
   S.events = ev.data ?? [];
   S.results = Object.fromEntries((re.data ?? []).map(r => [r.event_id, { target: r.target_id, kind: r.kind, accepted: r.accepted, votes: r.votes }]));
   S.me = S.players.find(p => p.user_id === S.user.id) ?? null;
-  S.mine = {}; S.endChoice = {}; S.picks = {}; S.messages = []; S.offer = null; S.recruits = {}; S.locks = {};
+  S.mine = {}; S.chests = {}; S.endChoice = {}; S.picks = {}; S.messages = []; S.offer = null; S.recruits = {}; S.locks = {};
   if (S.me && S.roles[S.me.id] === 'traitor') {
     // Newest 200, then back into reading order (the oldest 200 would freeze the chat once it got long).
     const { data } = await sb.from('messages').select('*').eq('game_id', g).order('created_at', { ascending: false }).limit(200);
@@ -75,6 +75,7 @@ async function loadGame() {
     if (!S.me) break;
     const { data } = await sb.rpc('my_pick', { p_event: e.id });
     if (data?.length) S.mine[e.id] = { kind: data[0].kind, target: data[0].target_id };
+    if (e.tied) S.chests[e.id] = (await sb.rpc('my_chests', { p_event: e.id })).data;
     if (e.kind === 'endgame') S.endChoice[e.id] = (await sb.rpc('my_endgame', { p_event: e.id })).data;
     if (e.kind === 'murder' && S.roles[S.me.id] === 'traitor') S.picks[e.id] = (await sb.rpc('team_picks', { p_event: e.id })).data ?? [];
   }
@@ -223,6 +224,23 @@ function playerGrid() {
 // The traitors have until picks_close_at to agree; windows saved before that was added just use the close.
 const traitorClock = e => `<p class="clock">${countdown(e.picks_close_at ?? e.closes_at)}<small>to agree</small></p>`;
 
+// A tied final banishment: the tied players each take a chest and one hides a shield. Others just wait.
+function chestPanel(e, clock) {
+  const c = S.chests[e.id] ?? { taken: [], mine: null };
+  const names = e.tied.map(id => esc(name(id))).join(' and ');
+  if (!e.tied.includes(S.me.id)) {
+    return `<div class="slip"><h3>Tie-break</h3>${clock}<p>The vote is tied between ${names}. They are choosing chests, and the one who finds the shield is safe.</p></div>`;
+  }
+  const chests = e.tied.map((_, i) => {
+    const n = i + 1, taken = c.taken.includes(n);
+    return `<button class="${c.mine === n ? '' : 'ghost'}" data-act="chest" data-ev="${esc(e.id)}" data-chest="${n}" ${taken || c.mine ? 'disabled' : ''}>Chest ${n}</button>`;
+  }).join('');
+  return `<div class="slip"><h3>Tie-break: choose a chest</h3>${clock}
+    <p>The vote is tied between ${names}. One chest hides a shield and the player who finds it is safe. The other is banished. Choose a chest: you can't change it, and you can't take one that's already taken.</p>
+    <div class="row">${chests}</div>
+    <p class="muted choice">${c.mine ? `You chose chest ${c.mine}. Waiting for the others.` : 'You have not chosen yet.'}</p></div>`;
+}
+
 function eventPanel(e) {
   const me = S.me, murder = e.kind === 'murder';
   if (!me?.alive) return '';
@@ -237,6 +255,7 @@ function eventPanel(e) {
       <div class="row">${pick(true, 'End the game')}${pick(false, 'Keep playing')}</div>
       <p class="muted choice">Your choice: ${c === true ? 'end the game' : c === false ? 'keep playing' : 'nothing yet'}. You can change it until everyone has answered.</p></div>`;
   }
+  if (e.tied) return chestPanel(e, clock);
   if (!murder) {
     const voted = mine?.target && S.players.find(p => p.id === mine.target);
     // A murder can land while a banishment is still open; votes for the victim are dropped at the close.
@@ -756,6 +775,7 @@ const actions = {
     await call('respond_recruit', { p_event: el.dataset.ev, p_accept: false });
     if (!S.error) { S.notice = 'You refused. You will be murdered when the results are revealed.'; render(); }
   },
+  chest: el => call('cast_chest', { p_event: el.dataset.ev, p_chest: Number(el.dataset.chest) }),
   endgame: el => call('cast_endgame', { p_event: el.dataset.ev, p_end: el.dataset.end === 'true' }),
   revealme: () => call('reveal_my_role', { p_game: S.game.id }),
   gmreveal: el => call('gm_reveal_role', { p_player: el.dataset.player }),
