@@ -47,6 +47,7 @@ button.ghost:hover:not(:disabled) { background: var(--panel); }
 button.active { border-color: var(--orange); color: var(--orange); }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row > input, .row > select { flex: 1 1 180px; }
+.chests button { flex: 1 1 140px; padding: 28px 12px; font-size: 1.2rem; }
 .form { display: grid; gap: 10px; margin-top: 16px; }
 .seg { display: flex; gap: 8px; margin-top: 20px; }
 .seg button { flex: 1; }

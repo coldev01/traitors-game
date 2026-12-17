@@ -233,11 +233,11 @@ function chestPanel(e, clock) {
   }
   const chests = e.tied.map((_, i) => {
     const n = i + 1, taken = c.taken.includes(n);
-    return `<button class="${c.mine === n ? '' : 'ghost'}" data-act="chest" data-ev="${esc(e.id)}" data-chest="${n}" ${taken || c.mine ? 'disabled' : ''}>Chest ${n}</button>`;
+    return `<button class="${c.mine === n ? '' : 'ghost'}" data-act="chest" data-ev="${esc(e.id)}" data-chest="${n}" ${taken || c.mine ? 'disabled' : ''}>Chest ${n}${taken && c.mine !== n ? ' (taken)' : ''}</button>`;
   }).join('');
   return `<div class="slip"><h3>Tie-break: choose a chest</h3>${clock}
     <p>The vote is tied between ${names}. One chest hides a shield and the player who finds it is safe. The other is banished. Choose a chest: you can't change it, and you can't take one that's already taken.</p>
-    <div class="row">${chests}</div>
+    <div class="row chests">${chests}</div>
     <p class="muted choice">${c.mine ? `You chose chest ${c.mine}. Waiting for the others.` : 'You have not chosen yet.'}</p></div>`;
 }
 
