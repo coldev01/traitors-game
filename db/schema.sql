@@ -166,6 +166,10 @@ create table if not exists chest_picks (
   unique (event_id, chest)
 );
 alter table chest_picks enable row level security;
+-- The GM can answer for a player who can't (gm_proxy_*). proxy marks those so the result says so; the player's own
+-- later answer clears it.
+alter table actions add column if not exists proxy boolean not null default false;
+alter table chest_picks add column if not exists proxy boolean not null default false;
 -- Without these, deleting a game that has votes or chat fails: the cascade removes players but these rows still point at them.
 alter table actions drop constraint if exists actions_target_id_fkey, add constraint actions_target_id_fkey foreign key (target_id) references players on delete set null;
 alter table event_results drop constraint if exists event_results_target_id_fkey, add constraint event_results_target_id_fkey foreign key (target_id) references players on delete set null;
@@ -382,7 +386,7 @@ begin
     raise exception 'invalid target';
   end if;
   insert into actions (event_id, player_id, target_id) values (p_event, me, p_target)
-  on conflict (event_id, player_id) do update set target_id = excluded.target_id, created_at = now();
+  on conflict (event_id, player_id) do update set target_id = excluded.target_id, proxy = false, created_at = now();
   perform settle_untimed(p_event);
 end $$;
 
@@ -397,7 +401,7 @@ begin
   if me is null or not (select alive from players where id = me) then raise exception 'not allowed'; end if;
   if p_end is null then raise exception 'choose end or keep playing'; end if;
   insert into actions (event_id, player_id, end_vote) values (p_event, me, p_end)
-  on conflict (event_id, player_id) do update set end_vote = excluded.end_vote, created_at = now();
+  on conflict (event_id, player_id) do update set end_vote = excluded.end_vote, proxy = false, created_at = now();
   perform settle_untimed(p_event);
 end $$;
 
@@ -426,6 +430,56 @@ $$;
 
 revoke execute on function cast_chest(uuid, int), my_chests(uuid) from public, anon;
 grant execute on function cast_chest(uuid, int), my_chests(uuid) to authenticated;
+
+-- The GM answering for a player who can't (remote, away, on leave): the player tells them their choice. Same checks
+-- as the player's own functions, and the result shows the answer as given by proxy.
+create or replace function gm_proxy_vote(p_event uuid, p_player uuid, p_target uuid) returns void language plpgsql security definer set search_path = public as $$
+declare ev events;
+begin
+  if not is_admin() then raise exception 'admin only'; end if;
+  perform pg_advisory_xact_lock(727001);
+  select * into ev from events where id = p_event;
+  if ev.id is null or ev.kind <> 'banishment' or ev.status <> 'open' or now() >= ev.closes_at or ev.tied is not null then raise exception 'event not open'; end if;
+  if not exists (select 1 from players where id = p_player and game_id = ev.game_id and alive) then raise exception 'not allowed'; end if;
+  if p_target is null or p_target = p_player or not exists (select 1 from players where id = p_target and game_id = ev.game_id and alive) then
+    raise exception 'invalid target';
+  end if;
+  insert into actions (event_id, player_id, target_id, proxy) values (p_event, p_player, p_target, true)
+  on conflict (event_id, player_id) do update set target_id = excluded.target_id, proxy = true, created_at = now();
+  perform settle_untimed(p_event);
+end $$;
+
+create or replace function gm_proxy_endgame(p_event uuid, p_player uuid, p_end boolean) returns void language plpgsql security definer set search_path = public as $$
+declare ev events;
+begin
+  if not is_admin() then raise exception 'admin only'; end if;
+  perform pg_advisory_xact_lock(727001);
+  select * into ev from events where id = p_event;
+  if ev.id is null or ev.kind <> 'endgame' or ev.status <> 'open' then raise exception 'event not open'; end if;
+  if not exists (select 1 from players where id = p_player and game_id = ev.game_id and alive) then raise exception 'not allowed'; end if;
+  if p_end is null then raise exception 'choose end or keep playing'; end if;
+  insert into actions (event_id, player_id, end_vote, proxy) values (p_event, p_player, p_end, true)
+  on conflict (event_id, player_id) do update set end_vote = excluded.end_vote, proxy = true, created_at = now();
+  perform settle_untimed(p_event);
+end $$;
+
+create or replace function gm_proxy_chest(p_event uuid, p_player uuid, p_chest int) returns void language plpgsql security definer set search_path = public as $$
+declare ev events;
+begin
+  if not is_admin() then raise exception 'admin only'; end if;
+  perform pg_advisory_xact_lock(727001);
+  select * into ev from events where id = p_event;
+  if ev.id is null or ev.kind <> 'banishment' or ev.status <> 'open' or ev.tied is null then raise exception 'event not open'; end if;
+  if not (p_player = any(ev.tied)) then raise exception 'not allowed'; end if;
+  if p_chest is null or p_chest < 1 or p_chest > cardinality(ev.tied) then raise exception 'invalid chest'; end if;
+  if exists (select 1 from chest_picks where event_id = p_event and player_id = p_player) then raise exception 'They have already chosen a chest'; end if;
+  if exists (select 1 from chest_picks where event_id = p_event and chest = p_chest) then raise exception 'That chest is taken'; end if;
+  insert into chest_picks (event_id, player_id, chest, proxy) values (p_event, p_player, p_chest, true);
+  perform settle_untimed(p_event);
+end $$;
+
+revoke execute on function gm_proxy_vote(uuid, uuid, uuid), gm_proxy_endgame(uuid, uuid, boolean), gm_proxy_chest(uuid, uuid, int) from public, anon;
+grant execute on function gm_proxy_vote(uuid, uuid, uuid), gm_proxy_endgame(uuid, uuid, boolean), gm_proxy_chest(uuid, uuid, int) to authenticated;
 
 create or replace function pick_victim(p_event uuid, p_target uuid) returns void language plpgsql security definer set search_path = public as $$
 declare ev events; me uuid;
@@ -666,7 +720,7 @@ begin
 
   v_shield := 1 + floor(random() * k)::int;
   select player_id into v_saved from chest_picks where event_id = p_event and chest = v_shield;
-  select string_agg(format('%s chose chest %s', p.display_name, c.chest), ', ' order by c.chest) into v_picks
+  select string_agg(format('%s chose chest %s%s', p.display_name, c.chest, case when c.proxy then ' (by proxy)' else '' end), ', ' order by c.chest) into v_picks
   from chest_picks c join players p on p.id = c.player_id where c.event_id = p_event;
   v_note := format('%s. The shield was in chest %s, so %s is safe.', v_picks, v_shield, (select display_name from players where id = v_saved));
   if k > 2 then
@@ -756,7 +810,7 @@ begin
   select game_id, tie_note into v_game, v_note from events where id = p_event;
   select string_agg(format('• %s: %s (%s)', tname, cnt, voters), E'\n' order by cnt desc, tname), max(cnt)
   into v_lines, v_top
-  from (select t.display_name as tname, count(*) as cnt, string_agg(voter.display_name, ', ' order by voter.display_name) as voters
+  from (select t.display_name as tname, count(*) as cnt, string_agg(voter.display_name || case when a.proxy then ' (by proxy)' else '' end, ', ' order by voter.display_name) as voters
         from actions a
         join players voter on voter.id = a.player_id and voter.alive
         join players t on t.id = a.target_id and t.alive
@@ -1201,7 +1255,7 @@ begin
     'out', (select count(*) from players where game_id = p_game and not alive),
     'events', coalesce((select jsonb_agg(x order by x ->> 'opens_at') from (
       select jsonb_build_object(
-        'id', e.id, 'kind', e.kind, 'status', e.status, 'untimed', e.untimed,
+        'id', e.id, 'kind', e.kind, 'status', e.status, 'untimed', e.untimed, 'tied', e.tied,
         'opens_at', e.opens_at, 'closes_at', e.closes_at, 'reveals_at', e.reveals_at,
         'picks_close_at', e.picks_close_at, 'locked', exists (select 1 from murder_locks l where l.event_id = e.id),
         'voters', case when e.kind <> 'murder' then (select count(*) from players p where p.game_id = e.game_id and p.alive and not p.away) end,

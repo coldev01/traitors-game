@@ -1473,5 +1473,55 @@ select tests.eq((select cardinality(tied) from events where id = '00000000-0000-
 select tests.eq((select count(*) from chest_picks where event_id = '00000000-0000-0000-0000-0000000000b3'), 0::bigint, 'picks are cleared for the next round');
 rollback to savepoint s20c;
 
+-- the GM can answer for a player, and the result says so
+savepoint s21a;
+select set_config('t.g', tests.make_game(6)::text, false);
+select tests.set_traitors(tests.g(), array['a', 'b']);
+update players set alive = false where id in (tests.pid(tests.g(), 'e'), tests.pid(tests.g(), 'f'));
+update games set phase = 'final' where id = tests.g();
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, untimed) values
+  ('00000000-0000-0000-0000-0000000000c1', tests.g(), 'banishment', now() - interval '1 hour', now() + interval '10 years', now() + interval '10 years', 'open', true);
+select tests.act_as('a');
+select tests.throws(format($$select gm_proxy_vote('00000000-0000-0000-0000-0000000000c1', %L, %L)$$, tests.pid(tests.g(), 'a'), tests.pid(tests.g(), 'b')), 'admin only', 'only the GM can vote for someone');
+select tests.reset();
+select tests.vote_all('00000000-0000-0000-0000-0000000000c1', array['a', 'b', 'c'], 'd');
+select tests.act_as('gm');
+select tests.throws(format($$select gm_proxy_vote('00000000-0000-0000-0000-0000000000c1', %L, %L)$$, tests.pid(tests.g(), 'd'), tests.pid(tests.g(), 'd')), 'invalid target', 'they cannot vote for themselves');
+select gm_proxy_vote('00000000-0000-0000-0000-0000000000c1', tests.pid(tests.g(), 'd'), tests.pid(tests.g(), 'a'));
+select tests.reset();
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000c1'), 'revealed', 'the proxy vote completed the vote');
+select tests.ok((select votes like '%(by proxy)%' from event_results where event_id = '00000000-0000-0000-0000-0000000000c1'), 'the result marks the proxy vote');
+rollback to savepoint s21a;
+
+savepoint s21b;
+select set_config('t.g', tests.make_game(6)::text, false);
+select tests.set_traitors(tests.g(), array['a', 'b']);
+update games set phase = 'endgame' where id = tests.g();
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, untimed) values
+  ('00000000-0000-0000-0000-0000000000c2', tests.g(), 'endgame', now() - interval '1 hour', now() + interval '10 years', now() + interval '10 years', 'open', true);
+select tests.endgame_all('00000000-0000-0000-0000-0000000000c2', array['a', 'b', 'c', 'd', 'e'], true);
+select tests.act_as('gm');
+select gm_proxy_endgame('00000000-0000-0000-0000-0000000000c2', tests.pid(tests.g(), 'f'), true);
+select tests.reset();
+select tests.eq((select revealing from games where id = tests.g()), true, 'a proxy end answer counts');
+rollback to savepoint s21b;
+
+savepoint s21c;
+select set_config('t.g', tests.make_game(6)::text, false);
+select tests.set_traitors(tests.g(), array['a', 'b']);
+update players set alive = false where id in (tests.pid(tests.g(), 'e'), tests.pid(tests.g(), 'f'));
+update games set phase = 'final' where id = tests.g();
+insert into events (id, game_id, kind, opens_at, closes_at, reveals_at, status, untimed) values
+  ('00000000-0000-0000-0000-0000000000c3', tests.g(), 'banishment', now() - interval '1 hour', now() + interval '10 years', now() + interval '10 years', 'open', true);
+select tests.vote_all('00000000-0000-0000-0000-0000000000c3', array['a', 'b'], 'c');
+select tests.vote_all('00000000-0000-0000-0000-0000000000c3', array['c', 'd'], 'a');
+select tests.chest('00000000-0000-0000-0000-0000000000c3', 'a', 1);
+select tests.act_as('gm');
+select gm_proxy_chest('00000000-0000-0000-0000-0000000000c3', tests.pid(tests.g(), 'c'), 2);
+select tests.reset();
+select tests.eq((select status from events where id = '00000000-0000-0000-0000-0000000000c3'), 'revealed', 'a proxy chest completes the pick');
+select tests.ok((select votes like '%c chose chest 2 (by proxy)%' from event_results where event_id = '00000000-0000-0000-0000-0000000000c3'), 'the result marks the proxy chest');
+rollback to savepoint s21c;
+
 rollback;
 select 'all tests passed' as result;

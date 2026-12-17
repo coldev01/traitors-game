@@ -464,6 +464,24 @@ function awayCard() {
     ${alive.map(p => `<label class="pick"><input type="checkbox" data-act="away" data-player="${esc(p.id)}" ${p.away ? 'checked' : ''}> ${esc(p.display_name)}</label>`).join('')}</div>`;
 }
 
+// The GM answering for a player who can't (they tell the GM their choice). The result marks it "by proxy".
+const proxyEvent = () => S.dash?.events.find(x => x.status === 'open' && x.kind !== 'murder');
+function proxyCard() {
+  const e = proxyEvent();
+  if (!e) return '';
+  const pr = S.proxy ??= {};
+  const alive = S.players.filter(p => p.alive);
+  const opt = (v, label, sel) => `<option value="${esc(v)}" ${sel ? 'selected' : ''}>${esc(label)}</option>`;
+  const voters = e.tied ? alive.filter(p => e.tied.includes(p.id)) : alive;
+  const choices = e.tied ? e.tied.map((_, i) => opt(i + 1, `Chest ${i + 1}`, String(i + 1) === pr.choice))
+    : e.kind === 'endgame' ? [opt('true', 'End the game', pr.choice === 'true'), opt('false', 'Keep playing', pr.choice === 'false')]
+    : alive.filter(p => p.id !== pr.player).map(p => opt(p.id, p.display_name, p.id === pr.choice));
+  return `<div class="dash-item"><b>Answer for a player</b><p class="muted">For someone who can't take part right now: enter the choice they gave you. It shows as "by proxy" in the result.</p>
+    <div class="row proxy"><label>Player<select name="proxyplayer"><option value="">Choose a player</option>${voters.map(p => opt(p.id, p.display_name, p.id === pr.player)).join('')}</select></label>
+    <label>${e.tied ? 'Their chest' : e.kind === 'endgame' ? 'Their answer' : 'Their vote to banish'}<select name="proxychoice"><option value="">Choose</option>${choices.join('')}</select></label>
+    <button class="ghost" data-act="proxy" ${pr.player && pr.choice ? '' : 'disabled'}>Answer for them</button></div></div>`;
+}
+
 function dashboard() {
   const d = S.dash;
   if (!d || S.game.status !== 'active') return '';
@@ -504,7 +522,7 @@ function dashboard() {
     <div>${items || '<p class="muted">Nothing is scheduled.</p>'}${turnout}</div>
     <div><div class="dash-item"><b>Delay the whole game</b><p class="muted">Moves every event still to come, for a holiday or an outage.</p>
       <div class="row"><button class="ghost" data-act="shift" data-by="1 day">Delay a day</button>
-      <button class="ghost" data-act="shift" data-by="2 days">Delay 2 days</button></div></div>${awayCard()}</div></div></div>`;
+      <button class="ghost" data-act="shift" data-by="2 days">Delay 2 days</button></div></div>${awayCard()}${proxyCard()}</div></div></div>`;
 }
 
 // Everything, including roles and picks. Hidden until asked for so the GM never spoils themself by accident.
@@ -775,6 +793,13 @@ const actions = {
     await call('respond_recruit', { p_event: el.dataset.ev, p_accept: false });
     if (!S.error) { S.notice = 'You refused. You will be murdered when the results are revealed.'; render(); }
   },
+  proxy: el => {
+    const e = proxyEvent(), { player, choice } = S.proxy;
+    S.proxy = {};
+    if (e.tied) return call('gm_proxy_chest', { p_event: e.id, p_player: player, p_chest: Number(choice) });
+    if (e.kind === 'endgame') return call('gm_proxy_endgame', { p_event: e.id, p_player: player, p_end: choice === 'true' });
+    return call('gm_proxy_vote', { p_event: e.id, p_player: player, p_target: choice });
+  },
   chest: el => call('cast_chest', { p_event: el.dataset.ev, p_chest: Number(el.dataset.chest) }),
   endgame: el => call('cast_endgame', { p_event: el.dataset.ev, p_end: el.dataset.end === 'true' }),
   revealme: () => call('reveal_my_role', { p_game: S.game.id }),
@@ -825,6 +850,8 @@ document.addEventListener('click', async e => {
 });
 document.addEventListener('change', e => {
   if (e.target.name === 'vote') { S.voteSel = e.target.value; render(); }
+  if (e.target.name === 'proxyplayer') { S.proxy = { player: e.target.value, choice: '' }; render(); }
+  if (e.target.name === 'proxychoice') { (S.proxy ??= {}).choice = e.target.value; render(); }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter') ({ chat: actions.send, pw: actions.login, gmchat: actions.gmsend })[e.target.id]?.();
